@@ -1,3 +1,6 @@
+// ช่วงเวลาสูงสุดที่ยอมให้ไม่เขียน KV เลย (ms) - 5 นาที => <= 288 put/วัน/เครื่อง
+const MAX_WRITE_GAP_MS = 5 * 60 * 1000;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -15,17 +18,43 @@ export default {
         pendingCmd = cmdRaw ? JSON.parse(cmdRaw) : null;
         if (pendingCmd) await env.IP_STORE.delete(`cmd:${device}`);
 
-        const payload = {
+        const core = {
           device,
           publicIp: request.headers.get("CF-Connecting-IP") || "-",
           lanIp: data.lanIp || "-",
           wslIp: data.wslIp || "-",
           tailscaleIp: data.tailscaleIp || "-",
           activePorts:  Array.isArray(data.activePorts)  ? data.activePorts  : [],
-          allowedPorts: Array.isArray(data.allowedPorts) ? data.allowedPorts : [],
-          updatedAt: new Date().toLocaleString("th-TH", { timeZone: "Asia/Bangkok" })
+          allowedPorts: Array.isArray(data.allowedPorts) ? data.allowedPorts : []
         };
-        await env.IP_STORE.put(`dev:${device}`, JSON.stringify(payload));
+
+        // เขียน KV เฉพาะเมื่อข้อมูลเปลี่ยน หรือเกิน MAX_WRITE_GAP_MS นับจาก write ล่าสุด
+        // กัน free tier limit 1,000 put/วัน (heartbeat ทุก 10 วิ = 8,640 ครั้ง/วัน)
+        const prevRaw = await env.IP_STORE.get(`dev:${device}`);
+        let prev = null;
+        try { prev = prevRaw ? JSON.parse(prevRaw) : null; } catch { prev = null; }
+
+        const prevCore = prev ? {
+          device: prev.device,
+          publicIp: prev.publicIp,
+          lanIp: prev.lanIp,
+          wslIp: prev.wslIp,
+          tailscaleIp: prev.tailscaleIp,
+          activePorts: prev.activePorts || [],
+          allowedPorts: prev.allowedPorts || []
+        } : null;
+
+        const changed = !prevCore || JSON.stringify(prevCore) !== JSON.stringify(core);
+        const stale = !prev?.writtenAt || (Date.now() - prev.writtenAt) > MAX_WRITE_GAP_MS;
+
+        if (changed || stale) {
+          const payload = {
+            ...core,
+            writtenAt: Date.now(),
+            updatedAt: new Date().toLocaleString("th-TH", { timeZone: "Asia/Bangkok" })
+          };
+          await env.IP_STORE.put(`dev:${device}`, JSON.stringify(payload));
+        }
       }
       return Response.json({ ok: true, command: pendingCmd });
     }
